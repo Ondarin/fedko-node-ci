@@ -33,21 +33,66 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Check deployment secrets
+      - name: Generate Docker image tags
+        id: tag
+        run: |
+          echo "IMAGE_TAG=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+          echo "BRANCH_TAG=$(echo ${GITHUB_REF##*/})" >> $GITHUB_ENV
+
+      - name: Test app and database with docker compose
+        run: |
+          docker compose up -d --build
+          ok=
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:3000 && docker compose logs app | grep -q "Connected to Postgres!"; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          echo
+          docker compose logs
+          docker compose down -v
+          test -n "$ok"
+
+      - name: Check secrets
         id: secrets
         env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
         run: |
-          if [ -n "$EC2_HOST" ] && [ -n "$EC2_USER" ] && [ -n "$EC2_SSH_KEY_B64" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$DOCKER_USERNAME" ] && [ -n "$DOCKER_TOKEN" ]; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            if [ -n "$EC2_HOST" ] && [ -n "$EC2_USER" ] && [ -n "$EC2_SSH_KEY_B64" ]; then
+              echo "ec2=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::EC2 secrets are not set, deployment skipped"
+            fi
           else
-            echo "::warning::EC2 secrets are not set, deployment skipped"
+            echo "::warning::Docker Hub secrets are not set, push and deployment skipped"
           fi
 
+      - name: Log in to Docker Hub
+        if: steps.secrets.outputs.docker == 'true'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
+        run: echo "$DOCKER_TOKEN" | docker login -u "$DOCKER_USERNAME" --password-stdin
+
+      - name: Build and push Docker image
+        if: steps.secrets.outputs.docker == 'true'
+        env:
+          IMAGE: ${{ secrets.DOCKER_USERNAME }}/nodeapp
+        run: |
+          docker build -t "$IMAGE:$IMAGE_TAG" -t "$IMAGE:$BRANCH_TAG" .
+          docker push "$IMAGE:$IMAGE_TAG"
+          docker push "$IMAGE:$BRANCH_TAG"
+
       - name: Decode SSH key
-        if: steps.secrets.outputs.ready == 'true'
+        if: steps.secrets.outputs.ec2 == 'true'
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
@@ -57,25 +102,40 @@ jobs:
           chmod 600 ~/.ssh/ec2.pem
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      - name: Copy files to EC2
-        if: steps.secrets.outputs.ready == 'true'
+      - name: Copy docker-compose.yml to EC2
+        if: steps.secrets.outputs.ec2 == 'true'
         env:
           TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
         run: |
-          ssh -i ~/.ssh/ec2.pem "$TARGET" "mkdir -p ~/app"
-          scp -i ~/.ssh/ec2.pem -r index.js package.json dist "$TARGET:~/app/"
+          ssh -i ~/.ssh/ec2.pem "$TARGET" "mkdir -p ~/nodeapp"
+          scp -i ~/.ssh/ec2.pem docker-compose.yml "$TARGET:~/nodeapp/"
 
-      - name: Run application on EC2
-        if: steps.secrets.outputs.ready == 'true'
+      - name: Deploy on EC2 with docker compose
+        if: steps.secrets.outputs.ec2 == 'true'
         env:
           TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
         run: |
-          ssh -i ~/.ssh/ec2.pem "$TARGET" 'bash -se' <<'REMOTE'
-          if ! command -v node >/dev/null; then
-            cloud-init status --wait >/dev/null || true
-            sudo apt-get update -qq
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+          echo "$DOCKER_TOKEN" | ssh -i ~/.ssh/ec2.pem "$TARGET" "sudo sh -c 'command -v docker >/dev/null || (cloud-init status --wait >/dev/null; curl -fsSL https://get.docker.com | sh)' </dev/null && sudo docker login -u '$DOCKER_USERNAME' --password-stdin"
+          ssh -i ~/.ssh/ec2.pem "$TARGET" "DOCKER_USERNAME='$DOCKER_USERNAME' IMAGE_TAG='$IMAGE_TAG' bash -se" <<'REMOTE'
+          # Remove pm2 left over from earlier labs
+          if command -v pm2 >/dev/null; then
+            pm2 delete all || true
+            sudo env "PATH=$PATH" pm2 unstartup || true
+            pm2 kill || true
+            rm -f ~/.pm2/dump.pm2
+            sudo env "PATH=$PATH" npm uninstall -g pm2 || true
           fi
-          cd ~/app
-          node index.js
+
+          cd ~/nodeapp
+          printf 'DOCKER_USERNAME=%s\nIMAGE_TAG=%s\n' "$DOCKER_USERNAME" "$IMAGE_TAG" > .env
+          sudo docker compose down || true
+          sudo docker rm -f nodeapp || true
+          sudo docker compose pull
+          sudo docker compose up -d --no-build
+          sleep 15
+          sudo docker compose logs
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors http://localhost:3000
+          sudo docker logout
           REMOTE
