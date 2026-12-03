@@ -32,3 +32,50 @@ jobs:
           name: build-output
           path: dist/
           if-no-files-found: error
+
+      - name: Check deployment secrets
+        id: secrets
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
+        run: |
+          if [ -n "$EC2_HOST" ] && [ -n "$EC2_USER" ] && [ -n "$EC2_SSH_KEY_B64" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::EC2 secrets are not set, deployment skipped"
+          fi
+
+      - name: Decode SSH key
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY_B64" | base64 --decode > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Copy files to EC2
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+        run: |
+          ssh -i ~/.ssh/ec2.pem "$TARGET" "mkdir -p ~/app"
+          scp -i ~/.ssh/ec2.pem -r index.js package.json dist "$TARGET:~/app/"
+
+      - name: Run application on EC2
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+        run: |
+          ssh -i ~/.ssh/ec2.pem "$TARGET" 'bash -se' <<'REMOTE'
+          if ! command -v node >/dev/null; then
+            cloud-init status --wait >/dev/null || true
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+          fi
+          cd ~/app
+          node index.js
+          REMOTE
